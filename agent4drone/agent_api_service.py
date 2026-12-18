@@ -15,7 +15,13 @@ from pydantic import BaseModel
 from langchain_core.callbacks import BaseCallbackHandler
 
 # Import your existing project modules
-from uav_agent import UAVControlAgent, bool_setting, load_llm_settings
+from uav_agent import (
+    UAVControlAgent,
+    bool_setting,
+    build_user_message_content,
+    load_llm_settings,
+    resolve_provider_llm_config,
+)
 from logging_config import get_logger
 
 logger = get_logger("agent_api_service")
@@ -25,6 +31,7 @@ logger = get_logger("agent_api_service")
 # ------------------------------------------------------------------ #
 class CommandRequest(BaseModel):
     command: str
+    images: Optional[List[Any]] = None
 
 class TokenUsage(BaseModel):
     prompt_tokens: int = 0
@@ -67,6 +74,9 @@ class HealthResponse(BaseModel):
     agent_initialized: bool
     model: Optional[str] = None
     provider: Optional[str] = None
+    max_context_length: Optional[int] = None
+    max_output_tokens: Optional[int] = None
+    supports_vision: Optional[bool] = None
 
 def make_json_safe(value: Any) -> Any:
     """
@@ -154,27 +164,29 @@ def initialize_agent_from_settings() -> UAVControlAgent:
     if not config:
         raise RuntimeError(f"Configuration for provider '{selected_provider_name}' not found.")
 
-    provider_type = config.get("type", "ollama")
-    base_url = config.get("base_url", "").strip()
-    model = config.get("default_model", "")
-    api_key = str(config.get("api_key", "") or "").strip()
-    
-    if provider_type == "ollama":
-        llm_provider = "ollama"
-        llm_base_url = None
-    else:
-        if "api.openai.com" in base_url:
-            llm_provider = "openai"
-        else:
-            llm_provider = "openai-compatible"
-        llm_base_url = base_url or None
+    resolved = resolve_provider_llm_config(selected_provider_name, config)
+    llm_provider = resolved["llm_provider"]
+    llm_base_url = resolved["llm_base_url"]
+    model = resolved["llm_model"]
+    api_key = resolved["llm_api_key"] or ""
+
+    if llm_provider == "openai-compatible" and not llm_base_url:
+        raise RuntimeError(
+            f"Provider '{selected_provider_name}' requires a base_url in {AGENT_CONFIG_FILE} "
+            "or via environment variable (e.g., QWEN_API_BASE_URL / LLM_BASE_URL / OPENAI_BASE_URL)."
+        )
 
     if config.get("requires_api_key") and not api_key:
-        api_key = os.getenv("OPENAI_API_KEY", "") or os.getenv("LLM_API_KEY", "")
-        if not api_key:
-            raise RuntimeError(f"Provider '{selected_provider_name}' requires an API key.")
+        raise RuntimeError(f"Provider '{selected_provider_name}' requires an API key.")
 
-    logger.info(f"Initializing Agent with Provider: {selected_provider_name}, Model: {model}")
+    logger.info(
+        "Initializing Agent with Provider: %s, Model: %s, MaxContext: %s, MaxOutput: %s, Vision: %s",
+        selected_provider_name,
+        model,
+        resolved["max_context_length"],
+        resolved["max_output_tokens"],
+        resolved["supports_vision"],
+    )
     
     uav_base_url = (
         os.getenv("UAV_API_URL")
@@ -215,6 +227,9 @@ def initialize_agent_from_settings() -> UAVControlAgent:
         debug=False,
         share_blackboard_by_session=share_blackboard_by_session,
         toolchain_json_recording=toolchain_json_recording,
+        max_context_length=resolved["max_context_length"],
+        max_output_tokens=resolved["max_output_tokens"],
+        supports_vision=resolved["supports_vision"],
     )
 
 @asynccontextmanager
@@ -243,10 +258,31 @@ app = FastAPI(
 @app.get("/health", response_model=HealthResponse)
 async def health_check():
     if agent_instance:
-        return HealthResponse(status="active", agent_initialized=True, provider="configured")
+        return HealthResponse(
+            status="active",
+            agent_initialized=True,
+            model=getattr(agent_instance, "llm_model", None),
+            provider="configured",
+            max_context_length=getattr(agent_instance, "max_context_length", None),
+            max_output_tokens=getattr(agent_instance, "max_output_tokens", None),
+            supports_vision=getattr(agent_instance, "supports_vision", None),
+        )
     return HealthResponse(status="warning", agent_initialized=False, provider=None)
 
-def process_agent_command(job_id: str, command: str):
+def _validate_request_images(command: str, images: Optional[List[Any]]) -> None:
+    if not images:
+        return
+    try:
+        build_user_message_content(
+            command,
+            images=images,
+            supports_vision=bool(getattr(agent_instance, "supports_vision", False)),
+            allow_local_files=False,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+def process_agent_command(job_id: str, command: str, images: Optional[List[Any]] = None):
     """
     Background task wrapper with cancellation support.
     """
@@ -270,7 +306,15 @@ def process_agent_command(job_id: str, command: str):
         cancel_callback = CancellationCallback(job_id)
         
         # This requires UAVControlAgent.execute to accept 'callbacks'
-        result_data = agent_instance.execute(command, callbacks=[cancel_callback])
+        if images:
+            result_data = agent_instance.execute(
+                command,
+                callbacks=[cancel_callback],
+                images=images,
+                allow_local_files=False,
+            )
+        else:
+            result_data = agent_instance.execute(command, callbacks=[cancel_callback])
         
         # Double check in case it was cancelled at the very end
         if job.status == JobStatus.CANCELLED:
@@ -300,6 +344,7 @@ async def execute_command_async(request: CommandRequest, background_tasks: Backg
     command = request.command.strip()
     if not command:
         raise HTTPException(status_code=400, detail="Command cannot be empty")
+    _validate_request_images(command, request.images)
 
     job_id = str(uuid.uuid4())
     job = JobInfo(
@@ -310,7 +355,7 @@ async def execute_command_async(request: CommandRequest, background_tasks: Backg
     )
     jobs[job_id] = job
     
-    background_tasks.add_task(process_agent_command, job_id, command)
+    background_tasks.add_task(process_agent_command, job_id, command, request.images)
     
     return AsyncCommandResponse(job_id=job_id, status=JobStatus.QUEUED)
 
@@ -347,8 +392,16 @@ async def execute_command(request: CommandRequest):
     """Synchronous execution (Blocking)"""
     if not agent_instance:
         raise HTTPException(status_code=503, detail="Agent not initialized")
-    
-    return command_response_from_result(agent_instance.execute(request.command))
+    command = request.command.strip()
+    if not command:
+        raise HTTPException(status_code=400, detail="Command cannot be empty")
+    _validate_request_images(command, request.images)
+
+    if request.images:
+        return command_response_from_result(
+            agent_instance.execute(command, images=request.images, allow_local_files=False)
+        )
+    return command_response_from_result(agent_instance.execute(command))
 
 @app.get("/agent/session", response_model=SessionSummaryResponse)
 async def get_session_summary():

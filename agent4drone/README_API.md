@@ -34,7 +34,7 @@ Since agent commands can take 1-3 minutes to process, use the async "Job" patter
 **Step 1: Submit Command**
 - **Endpoint:** `/agent/command/async`
 - **Method:** `POST`
-- **Body:** `{"command": "Take off drone-1..."}`
+- **Body:** `{"command": "Take off drone-1..."}` (optionally include `"images": ["https://...", "data:image/png;base64,..."]` when the active model supports vision)
 - **Response:**
   ```json
   {
@@ -124,11 +124,12 @@ if __name__ == "__main__":
 
 ## ⚙️ Configuration
 
-The server uses `llm_settings.json` for LLM provider configuration. 
+The server uses `llm_settings.json` for LLM provider configuration (copy from `llm_settings.example.json`, which includes a `Qwen3.8 Flash Next` OpenAI-compatible preset with `max_context_length: 262144`, `max_output_tokens: 65536`, and `supports_vision: true`).
 
 **Environment Variables:**
 - `UAV_API_URL`: Override UAV simulator URL (Default: `http://localhost:8000`)
 - `UAV_API_KEY`: API key for the UAV simulator.
-- `OPENAI_API_KEY` / `LLM_API_KEY`: Fallback API keys.
+- `QWEN_API_BASE_URL` / `LLM_BASE_URL` / `OPENAI_BASE_URL`: OpenAI-compatible LLM endpoint URL (keeps private endpoints out of `llm_settings.json`).
+- `QWEN_API_KEY` / `OPENAI_API_KEY` / `LLM_API_KEY`: LLM provider API keys.
 
 ```

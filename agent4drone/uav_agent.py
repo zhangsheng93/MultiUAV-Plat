@@ -5,7 +5,9 @@ This module preserves the public behavior of the legacy UAV agent while
 switching the internal agent runtime away from langchain_classic.
 """
 import argparse
+import base64
 import json
+import mimetypes
 import os
 import uuid
 from datetime import datetime
@@ -31,37 +33,70 @@ logger = get_logger(__name__)
 
 
 def patch_openai_compatible_reasoning_content() -> None:
-    """Preserve DeepSeek thinking-mode reasoning_content across tool calls."""
+    """Preserve thinking-mode reasoning fields across tool calls for OpenAI-compatible models."""
     if getattr(openai_chat_base, "_uav_reasoning_content_patched", False):
         return
 
     original_to_message = openai_chat_base._convert_dict_to_message
     original_to_dict = openai_chat_base._convert_message_to_dict
+    original_delta_to_chunk = getattr(openai_chat_base, "_convert_delta_to_message_chunk", None)
 
     def convert_dict_to_message_with_reasoning(message_dict: Any) -> Any:
         message = original_to_message(message_dict)
-        if (
-            isinstance(message, AIMessage)
-            and isinstance(message_dict, dict)
-            and "reasoning_content" in message_dict
-        ):
-            message.additional_kwargs["reasoning_content"] = message_dict["reasoning_content"]
+        if isinstance(message, AIMessage) and isinstance(message_dict, dict):
+            for field in ("reasoning_content", "reasoning"):
+                if field in message_dict and message_dict[field] is not None:
+                    message.additional_kwargs[field] = message_dict[field]
         return message
 
     def convert_message_to_dict_with_reasoning(message: Any, *args: Any, **kwargs: Any) -> Dict[str, Any]:
         message_dict = original_to_dict(message, *args, **kwargs)
         if isinstance(message, AIMessage):
-            reasoning_content = message.additional_kwargs.get("reasoning_content")
-            if reasoning_content is not None:
-                message_dict["reasoning_content"] = reasoning_content
+            for field in ("reasoning_content", "reasoning"):
+                reasoning_value = message.additional_kwargs.get(field)
+                if reasoning_value is not None:
+                    message_dict[field] = reasoning_value
         return message_dict
 
     openai_chat_base._convert_dict_to_message = convert_dict_to_message_with_reasoning
     openai_chat_base._convert_message_to_dict = convert_message_to_dict_with_reasoning
+
+    if callable(original_delta_to_chunk):
+        def convert_delta_to_chunk_with_reasoning(delta_dict: Any, *args: Any, **kwargs: Any) -> Any:
+            chunk = original_delta_to_chunk(delta_dict, *args, **kwargs)
+            if isinstance(delta_dict, dict) and hasattr(chunk, "additional_kwargs"):
+                for field in ("reasoning_content", "reasoning"):
+                    if field in delta_dict and delta_dict[field] is not None:
+                        chunk.additional_kwargs[field] = delta_dict[field]
+            return chunk
+
+        openai_chat_base._convert_delta_to_message_chunk = convert_delta_to_chunk_with_reasoning
+
     openai_chat_base._uav_reasoning_content_patched = True
 
 
 patch_openai_compatible_reasoning_content()
+
+
+KNOWN_MODEL_CAPABILITIES: Dict[str, Dict[str, Any]] = {
+    "qwen3.8-flash-next": {
+        "max_context_length": 262144,
+        "max_output_tokens": 65536,
+        "supports_vision": True,
+    },
+}
+
+SUPPORTED_IMAGE_MIME_TYPES: Dict[str, str] = {
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".webp": "image/webp",
+    ".gif": "image/gif",
+    ".bmp": "image/bmp",
+}
+
+DEFAULT_BASE_URL_ENV_VARS = ("LLM_BASE_URL", "OPENAI_BASE_URL", "OPENAI_API_BASE")
+DEFAULT_API_KEY_ENV_VARS = ("OPENAI_API_KEY", "LLM_API_KEY")
 
 
 def sanitize_for_log(value: Any, max_length: int = 1000) -> str:
@@ -159,10 +194,17 @@ def token_usage_from_llm_result(response: Any) -> Dict[str, int]:
 
 
 class ProviderTokenLoggingCallback(BaseCallbackHandler):
-    def __init__(self, command_id: str, provider: str, model: str):
+    def __init__(
+        self,
+        command_id: str,
+        provider: str,
+        model: str,
+        max_context_length: Optional[int] = None,
+    ):
         self.command_id = command_id
         self.provider = provider
         self.model = model
+        self.max_context_length = max_context_length
 
     def on_llm_end(self, response: Any, **kwargs: Any) -> Any:
         token_usage = token_usage_from_llm_result(response)
@@ -173,6 +215,18 @@ class ProviderTokenLoggingCallback(BaseCallbackHandler):
             self.model,
             format_token_usage_for_log(token_usage),
         )
+        if (
+            self.max_context_length
+            and token_usage["prompt_tokens"] >= int(self.max_context_length * 0.85)
+        ):
+            logger.warning(
+                "Provider LLM prompt nearing context limit command_id=%s provider=%s model=%s prompt_tokens=%d max_context_length=%d",
+                self.command_id,
+                self.provider,
+                self.model,
+                token_usage["prompt_tokens"],
+                self.max_context_length,
+            )
 
 
 def load_llm_settings(settings_path: str = "llm_settings.json") -> Optional[Dict[str, Any]]:
@@ -201,6 +255,298 @@ def bool_setting(value: Any, default: bool = False) -> bool:
     return bool(value)
 
 
+def int_setting(value: Any, default: Optional[int] = None) -> Optional[int]:
+    if value is None or isinstance(value, bool):
+        return default
+    if isinstance(value, str) and not value.strip():
+        return default
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError):
+        return default
+    return parsed if parsed > 0 else default
+
+
+def _env_var_names(value: Any) -> List[str]:
+    if isinstance(value, str):
+        return [item.strip() for item in value.split(",") if item.strip()]
+    if isinstance(value, (list, tuple)):
+        return [str(item).strip() for item in value if str(item).strip()]
+    return []
+
+
+def _first_env_value(names: List[str]) -> Optional[str]:
+    for name in names:
+        env_value = os.getenv(name, "").strip()
+        if env_value:
+            return env_value
+    return None
+
+
+def resolve_llm_base_url(
+    config: Optional[Dict[str, Any]] = None,
+    explicit_base_url: Optional[str] = None,
+) -> Optional[str]:
+    """Resolve an OpenAI-compatible base URL from explicit arg, provider config, or env vars."""
+    if explicit_base_url is not None:
+        cleaned = str(explicit_base_url).strip()
+        if cleaned:
+            return cleaned
+
+    env_candidates: List[str] = []
+    if isinstance(config, dict):
+        configured = str(config.get("base_url", "") or "").strip()
+        if configured:
+            return configured
+        env_candidates.extend(_env_var_names(config.get("base_url_env")))
+
+    env_candidates.extend(DEFAULT_BASE_URL_ENV_VARS)
+    return _first_env_value(env_candidates)
+
+
+def resolve_llm_api_key(
+    config: Optional[Dict[str, Any]] = None,
+    explicit_api_key: Optional[str] = None,
+    *,
+    allow_env_fallback: bool = True,
+) -> Optional[str]:
+    """Resolve an LLM API key from explicit arg, provider config, or env vars."""
+    if explicit_api_key is not None:
+        cleaned = str(explicit_api_key).strip()
+        if cleaned:
+            return cleaned
+
+    env_candidates: List[str] = []
+    if isinstance(config, dict):
+        configured = str(config.get("api_key", "") or "").strip()
+        if configured:
+            return configured
+        env_candidates.extend(_env_var_names(config.get("api_key_env")))
+
+    if not allow_env_fallback:
+        return None
+
+    env_candidates.extend(DEFAULT_API_KEY_ENV_VARS)
+    return _first_env_value(env_candidates)
+
+
+def _known_model_capabilities(model: Optional[str]) -> Dict[str, Any]:
+    normalized = str(model or "").strip().lower()
+    if not normalized:
+        return {}
+    if normalized in KNOWN_MODEL_CAPABILITIES:
+        return dict(KNOWN_MODEL_CAPABILITIES[normalized])
+    if "/" in normalized:
+        suffix = normalized.rsplit("/", 1)[-1]
+        if suffix in KNOWN_MODEL_CAPABILITIES:
+            return dict(KNOWN_MODEL_CAPABILITIES[suffix])
+    return {}
+
+
+def get_model_capabilities(
+    model: Optional[str],
+    config: Optional[Dict[str, Any]] = None,
+    *,
+    max_context_length: Optional[int] = None,
+    max_output_tokens: Optional[int] = None,
+    supports_vision: Optional[bool] = None,
+) -> Dict[str, Any]:
+    """Resolve model capability metadata (context window, output limit, vision support)."""
+    capabilities: Dict[str, Any] = {
+        "max_context_length": None,
+        "max_output_tokens": None,
+        "supports_vision": False,
+    }
+    capabilities.update(_known_model_capabilities(model))
+
+    def apply_mapping(mapping: Any) -> None:
+        if not isinstance(mapping, dict):
+            return
+        ctx = int_setting(mapping.get("max_context_length"))
+        if ctx is not None:
+            capabilities["max_context_length"] = ctx
+        out = int_setting(
+            mapping.get("max_output_tokens")
+            if mapping.get("max_output_tokens") is not None
+            else mapping.get("max_tokens")
+        )
+        if out is not None:
+            capabilities["max_output_tokens"] = out
+        if "supports_vision" in mapping and mapping.get("supports_vision") is not None:
+            capabilities["supports_vision"] = bool_setting(mapping.get("supports_vision"))
+        elif "supports_images" in mapping and mapping.get("supports_images") is not None:
+            capabilities["supports_vision"] = bool_setting(mapping.get("supports_images"))
+
+    if isinstance(config, dict):
+        apply_mapping(config)
+        per_model = config.get("model_capabilities")
+        if isinstance(per_model, dict) and model:
+            model_text = str(model).strip()
+            if model_text in per_model:
+                apply_mapping(per_model[model_text])
+            else:
+                model_lower = model_text.lower()
+                for key, value in per_model.items():
+                    if str(key).strip().lower() == model_lower:
+                        apply_mapping(value)
+                        break
+
+    explicit_ctx = int_setting(max_context_length)
+    if explicit_ctx is not None:
+        capabilities["max_context_length"] = explicit_ctx
+    explicit_out = int_setting(max_output_tokens)
+    if explicit_out is not None:
+        capabilities["max_output_tokens"] = explicit_out
+    if supports_vision is not None:
+        capabilities["supports_vision"] = bool_setting(supports_vision)
+
+    return capabilities
+
+
+def resolve_provider_llm_config(
+    provider_name: str,
+    config: Dict[str, Any],
+    *,
+    model_override: Optional[str] = None,
+    base_url_override: Optional[str] = None,
+    api_key_override: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Resolve provider runtime parameters without hardcoding secrets in settings files."""
+    provider_type = str(config.get("type", "ollama") or "ollama").strip()
+    model = str(model_override or "").strip() or str(config.get("default_model", "") or "").strip()
+    requires_api_key = bool(config.get("requires_api_key", False))
+
+    if provider_type == "ollama":
+        llm_provider = "ollama"
+        llm_base_url = None
+        llm_api_key = resolve_llm_api_key(
+            config,
+            explicit_api_key=api_key_override,
+            allow_env_fallback=requires_api_key,
+        )
+    else:
+        llm_base_url = resolve_llm_base_url(config, explicit_base_url=base_url_override)
+        if llm_base_url and "api.openai.com" in llm_base_url:
+            llm_provider = "openai"
+        else:
+            llm_provider = "openai-compatible"
+        llm_api_key = resolve_llm_api_key(
+            config,
+            explicit_api_key=api_key_override,
+            allow_env_fallback=requires_api_key,
+        )
+
+    capabilities = get_model_capabilities(model, config)
+    return {
+        "provider_name": provider_name,
+        "llm_provider": llm_provider,
+        "llm_model": model,
+        "llm_base_url": llm_base_url,
+        "llm_api_key": llm_api_key,
+        "requires_api_key": requires_api_key,
+        "max_context_length": capabilities["max_context_length"],
+        "max_output_tokens": capabilities["max_output_tokens"],
+        "supports_vision": capabilities["supports_vision"],
+    }
+
+
+def encode_image_bytes_to_data_url(image_bytes: bytes, mime_type: str = "image/png") -> str:
+    """Encode raw image bytes into an OpenAI-compatible data URI."""
+    encoded = base64.b64encode(image_bytes).decode("ascii")
+    return f"data:{mime_type};base64,{encoded}"
+
+
+def _normalize_image_url_source(source: Any, *, allow_local_files: bool = True) -> str:
+    if isinstance(source, Path):
+        source = str(source)
+    if not isinstance(source, str) or not source.strip():
+        raise ValueError("Image source must be a non-empty URL, data URI, or file path.")
+
+    value = source.strip()
+    lower = value.lower()
+    if lower.startswith("data:image/") and ";base64," in lower:
+        return value
+    if lower.startswith("http://") or lower.startswith("https://"):
+        return value
+
+    if not allow_local_files:
+        raise ValueError(
+            "Local image file paths are not allowed here; provide an http(s) URL or data:image/...;base64,... URI."
+        )
+
+    path = Path(value)
+    if not path.is_file():
+        raise ValueError(f"Image file not found: {value}")
+
+    mime_type = SUPPORTED_IMAGE_MIME_TYPES.get(path.suffix.lower())
+    if not mime_type:
+        guessed_type, _ = mimetypes.guess_type(str(path))
+        if guessed_type and guessed_type.startswith("image/"):
+            mime_type = guessed_type
+    if not mime_type:
+        raise ValueError(f"Unsupported image format for file: {value}")
+
+    return encode_image_bytes_to_data_url(path.read_bytes(), mime_type=mime_type)
+
+
+def normalize_image_input(image: Any, *, allow_local_files: bool = True) -> Dict[str, Any]:
+    """Normalize an image specification into an OpenAI-compatible image_url content block."""
+    detail: Optional[str] = None
+    source: Any = image
+
+    if isinstance(image, dict):
+        if image.get("type") == "image_url" and "image_url" in image:
+            image_url_value = image["image_url"]
+            if isinstance(image_url_value, dict):
+                source = image_url_value.get("url")
+                detail = image_url_value.get("detail")
+            else:
+                source = image_url_value
+        elif "url" in image:
+            source = image.get("url")
+            detail = image.get("detail")
+        elif "path" in image:
+            source = image.get("path")
+            detail = image.get("detail")
+        else:
+            raise ValueError(
+                "Image dictionary must contain 'url', 'path', or OpenAI-style {'type': 'image_url', 'image_url': ...}."
+            )
+
+    normalized_url = _normalize_image_url_source(source, allow_local_files=allow_local_files)
+    image_url_payload: Dict[str, Any] = {"url": normalized_url}
+    if detail is not None:
+        detail_text = str(detail).strip().lower()
+        if detail_text not in {"auto", "low", "high"}:
+            raise ValueError(f"Invalid image detail level: {detail!r}. Expected 'auto', 'low', or 'high'.")
+        image_url_payload["detail"] = detail_text
+
+    return {
+        "type": "image_url",
+        "image_url": image_url_payload,
+    }
+
+
+def build_user_message_content(
+    command: str,
+    images: Optional[List[Any]] = None,
+    *,
+    supports_vision: bool = False,
+    allow_local_files: bool = True,
+) -> Any:
+    """Build either a plain text message or OpenAI-compatible multimodal content blocks."""
+    if not images:
+        return command
+    if not supports_vision:
+        raise ValueError(
+            "Image input was provided, but the configured model does not support vision (supports_vision=False)."
+        )
+    content_blocks: List[Dict[str, Any]] = [{"type": "text", "text": command}]
+    for image in images:
+        content_blocks.append(normalize_image_input(image, allow_local_files=allow_local_files))
+    return content_blocks
+
+
 def prompt_user_for_llm_config() -> Dict[str, Any]:
     """Prompt user to select LLM provider and model."""
     settings = load_llm_settings()
@@ -221,9 +567,13 @@ def prompt_user_for_llm_config() -> Dict[str, Any]:
     for i, provider in enumerate(providers, 1):
         config = provider_configs[provider]
         default_marker = " (selected in settings)" if provider == selected_provider else ""
+        base_url_display = str(config.get("base_url", "") or "").strip()
+        if not base_url_display:
+            env_hint = ", ".join(_env_var_names(config.get("base_url_env")) or list(DEFAULT_BASE_URL_ENV_VARS))
+            base_url_display = f"(env: {env_hint})"
         print(f"  {i}. {provider}{default_marker}")
         print(f"     Type: {config.get('type', 'unknown')}")
-        print(f"     Base URL: {config.get('base_url', 'N/A')}")
+        print(f"     Base URL: {base_url_display}")
         print(f"     Requires API Key: {config.get('requires_api_key', False)}")
 
     print(f"\nSelect a provider (1-{len(providers)}) [default: {selected_provider or providers[0]}]: ", end="")
@@ -274,27 +624,38 @@ def prompt_user_for_llm_config() -> Dict[str, Any]:
 
     print(f"✅ Selected model: {chosen_model}")
 
-    provider_type = config.get("type", "ollama")
-    if provider_type == "openai-compatible":
-        if "api.openai.com" in config.get("base_url", ""):
-            llm_provider = "openai"
-        else:
-            llm_provider = "openai-compatible"
-    else:
-        llm_provider = provider_type
+    resolved = resolve_provider_llm_config(
+        chosen_provider,
+        config,
+        model_override=chosen_model,
+    )
+    llm_provider = resolved["llm_provider"]
+    llm_base_url = resolved["llm_base_url"]
+    api_key = resolved["llm_api_key"] or ""
 
-    api_key = str(config.get("api_key", "") or "").strip()
+    if llm_provider == "openai-compatible" and not llm_base_url:
+        env_hint = ", ".join(_env_var_names(config.get("base_url_env")) or list(DEFAULT_BASE_URL_ENV_VARS))
+        print(f"\n⚠️  This provider requires an OpenAI-compatible Base URL (or env: {env_hint}).")
+        print("Enter Base URL (e.g. http://host:port/v1): ", end="")
+        llm_base_url = input().strip() or None
+        if llm_base_url and "api.openai.com" in llm_base_url:
+            llm_provider = "openai"
+
     if config.get("requires_api_key", False) and not api_key:
-        print("\n⚠️  This provider requires an API key.")
+        env_hint = ", ".join(_env_var_names(config.get("api_key_env")) or list(DEFAULT_API_KEY_ENV_VARS))
+        print(f"\n⚠️  This provider requires an API key (or env: {env_hint}).")
         print("Enter API key (or press Enter to use environment variable): ", end="")
         api_key = input().strip()
 
     result = {
         "llm_provider": llm_provider,
         "llm_model": chosen_model,
-        "llm_base_url": config.get("base_url"),
+        "llm_base_url": llm_base_url,
         "llm_api_key": api_key if api_key else None,
         "provider_name": chosen_provider,
+        "max_context_length": resolved["max_context_length"],
+        "max_output_tokens": resolved["max_output_tokens"],
+        "supports_vision": resolved["supports_vision"],
     }
 
     print("\n" + "=" * 60)
@@ -303,7 +664,12 @@ def prompt_user_for_llm_config() -> Dict[str, Any]:
     print(f"Provider: {chosen_provider}")
     print(f"Type: {llm_provider}")
     print(f"Model: {chosen_model}")
-    print(f"Base URL: {config.get('base_url')}")
+    print(f"Base URL: {'configured' if llm_base_url else 'N/A'}")
+    if resolved["max_context_length"]:
+        print(f"Max Context Length: {resolved['max_context_length']}")
+    if resolved["max_output_tokens"]:
+        print(f"Max Output Tokens: {resolved['max_output_tokens']}")
+    print(f"Supports Vision: {resolved['supports_vision']}")
     if api_key:
         masked = "*" * (len(api_key) - 4) + api_key[-4:] if len(api_key) > 4 else "****"
         print(f"API Key: {masked}")
@@ -328,22 +694,37 @@ class UAVControlAgent:
         debug: bool = False,
         share_blackboard_by_session: bool = False,
         toolchain_json_recording: bool = False,
+        max_context_length: Optional[int] = None,
+        max_output_tokens: Optional[int] = None,
+        supports_vision: Optional[bool] = None,
     ):
         self.client = UAVAPIClient(base_url, api_key=uav_api_key)
         self.verbose = verbose
         self.debug = debug
         self.llm_provider = llm_provider
         self.llm_model = llm_model
+        capabilities = get_model_capabilities(
+            llm_model,
+            max_context_length=max_context_length,
+            max_output_tokens=max_output_tokens,
+            supports_vision=supports_vision,
+        )
+        self.max_context_length: Optional[int] = capabilities["max_context_length"]
+        self.max_output_tokens: Optional[int] = capabilities["max_output_tokens"]
+        self.supports_vision: bool = capabilities["supports_vision"]
         self.max_iterations = 150
         self.max_empty_response_retries = 2
         self.share_blackboard_by_session = share_blackboard_by_session
         self.toolchain_json_recording = toolchain_json_recording
         self._session_blackboards: Dict[str, PerceptionBlackboard] = {}
         logger.info(
-            "Initializing UAVControlAgent provider=%s model=%s base_url=%s",
+            "Initializing UAVControlAgent provider=%s model=%s base_url=%s max_context_length=%s max_output_tokens=%s supports_vision=%s",
             llm_provider,
             llm_model,
             base_url,
+            self.max_context_length,
+            self.max_output_tokens,
+            self.supports_vision,
         )
 
         if self.debug:
@@ -354,6 +735,11 @@ class UAVControlAgent:
             print(f"LLM Provider: {llm_provider}")
             print(f"LLM Model: {llm_model}")
             print(f"Temperature: {temperature}")
+            if self.max_context_length is not None:
+                print(f"Max Context Length: {self.max_context_length}")
+            if self.max_output_tokens is not None:
+                print(f"Max Output Tokens: {self.max_output_tokens}")
+            print(f"Supports Vision: {self.supports_vision}")
             print(f"Verbose: {verbose}")
             print()
 
@@ -444,34 +830,43 @@ class UAVControlAgent:
                 "Use 'ollama', 'openai', or 'openai-compatible'"
             )
 
-        if not llm_api_key:
+        resolved_api_key = resolve_llm_api_key(explicit_api_key=llm_api_key)
+        if not resolved_api_key:
             raise ValueError(
                 f"API key is required for {llm_provider} provider. "
                 "Use --llm-api-key or set environment variable."
             )
 
         if llm_provider == "openai":
-            final_base_url = llm_base_url or "https://api.openai.com/v1"
+            final_base_url = resolve_llm_base_url(explicit_base_url=llm_base_url) or "https://api.openai.com/v1"
             provider_name = "OpenAI"
         else:
-            if not llm_base_url:
-                raise ValueError("llm_base_url is required for openai-compatible provider")
-            final_base_url = llm_base_url
+            final_base_url = resolve_llm_base_url(explicit_base_url=llm_base_url)
+            if not final_base_url:
+                raise ValueError(
+                    "llm_base_url is required for openai-compatible provider "
+                    "(use --llm-base-url or set LLM_BASE_URL / OPENAI_BASE_URL)"
+                )
             provider_name = "OpenAI-Compatible API"
 
         if self.debug:
-            masked = "*" * (len(llm_api_key) - 4) + llm_api_key[-4:] if len(llm_api_key) > 4 else "****"
+            masked = "*" * (len(resolved_api_key) - 4) + resolved_api_key[-4:] if len(resolved_api_key) > 4 else "****"
             print(f"   Provider: {provider_name}")
-            print(f"   Base URL: {final_base_url}")
             print(f"   Model: {llm_model}")
+            if self.max_output_tokens is not None:
+                print(f"   Max Output Tokens: {self.max_output_tokens}")
             print(f"   API Key: {masked}")
 
-        llm = ChatOpenAI(
-            model=llm_model,
-            temperature=temperature,
-            api_key=llm_api_key,
-            base_url=final_base_url,
-        )
+        chat_kwargs: Dict[str, Any] = {
+            "model": llm_model,
+            "temperature": temperature,
+            "api_key": resolved_api_key,
+            "base_url": final_base_url,
+        }
+        if getattr(self, "max_output_tokens", None) is not None:
+            chat_kwargs["max_tokens"] = self.max_output_tokens
+
+        llm = ChatOpenAI(**chat_kwargs)
         if self.debug:
             print(f"✅ {provider_name} LLM initialized")
             print()
@@ -685,7 +1080,7 @@ Drones: {len(drones)} available
 
     def _stream_updates_to_steps(
         self,
-        command: str,
+        user_content: Any,
         config: Dict[str, Any],
         step_callback: Optional[Any],
     ) -> Dict[str, Any]:
@@ -706,7 +1101,7 @@ Drones: {len(drones)} available
 
         try:
             for chunk in self.agent.stream(
-                {"messages": [{"role": "user", "content": command}]},
+                {"messages": [{"role": "user", "content": user_content}]},
                 config=config,
                 stream_mode="updates",
             ):
@@ -851,6 +1246,9 @@ Drones: {len(drones)} available
             "task_type": session_context.get("task_type"),
             "task_description": session_context.get("task_description"),
             "max_iterations": getattr(self, "max_iterations", None),
+            "max_context_length": getattr(self, "max_context_length", None),
+            "max_output_tokens": getattr(self, "max_output_tokens", None),
+            "supports_vision": getattr(self, "supports_vision", False),
             "empty_response_retries": empty_response_retries,
             "share_blackboard_by_session": getattr(self, "share_blackboard_by_session", None),
         }
@@ -923,14 +1321,14 @@ Drones: {len(drones)} available
 
     def _run_agent_once(
         self,
-        command: str,
+        user_content: Any,
         config: Dict[str, Any],
         step_callback: Optional[Any],
     ) -> Dict[str, Any]:
         if step_callback:
-            return self._stream_updates_to_steps(command, config, step_callback)
+            return self._stream_updates_to_steps(user_content, config, step_callback)
         return self.agent.invoke(
-            {"messages": [{"role": "user", "content": command}]},
+            {"messages": [{"role": "user", "content": user_content}]},
             config=config,
         )
 
@@ -939,9 +1337,11 @@ Drones: {len(drones)} available
         command: str,
         callbacks: Optional[List[Any]] = None,
         step_callback: Optional[Any] = None,
+        images: Optional[List[Any]] = None,
+        allow_local_files: bool = True,
     ) -> Dict[str, Any]:
         """
-        Execute a natural language command.
+        Execute a natural language command (with optional image inputs for vision-capable models).
 
         Returns:
             Dictionary with 'output', 'intermediate_steps', and 'success' keys.
@@ -956,12 +1356,14 @@ Drones: {len(drones)} available
         elif callable(stop_api_recording):
             stop_api_recording()
         sanitized_command = sanitize_for_log(command)
+        image_count = len(images) if images else 0
         logger.info(
-            "Command started command_id=%s provider=%s model=%s command_length=%d command=\"%s\"",
+            "Command started command_id=%s provider=%s model=%s command_length=%d image_count=%d command=\"%s\"",
             command_id,
             self.llm_provider,
             self.llm_model,
             len(command),
+            image_count,
             sanitized_command,
         )
         if self.debug:
@@ -969,9 +1371,21 @@ Drones: {len(drones)} available
             print("🎯 Executing Command")
             print(f"{'=' * 60}")
             print(f"Command: {command}")
+            if image_count:
+                print(f"Images: {image_count}")
             print(f"{'=' * 60}\n")
 
         try:
+            normalized_image_blocks: List[Dict[str, Any]] = []
+            if images:
+                initial_content = build_user_message_content(
+                    command,
+                    images=images,
+                    supports_vision=getattr(self, "supports_vision", False),
+                    allow_local_files=allow_local_files,
+                )
+                normalized_image_blocks = list(initial_content[1:])
+
             self.blackboard = self._blackboard_for_current_command()
             self.tools = self._create_tools(self.blackboard)
             self.agent = self._create_agent_runtime()
@@ -984,6 +1398,7 @@ Drones: {len(drones)} available
                 command_id=command_id,
                 provider=self.llm_provider,
                 model=self.llm_model,
+                max_context_length=getattr(self, "max_context_length", None),
             )
             config["callbacks"] = [provider_token_callback]
             if callbacks:
@@ -1004,8 +1419,14 @@ Drones: {len(drones)} available
                     if step_callback:
                         step_callback(all_intermediate_steps + list(attempt_steps))
 
+                current_user_content: Any = (
+                    [{"type": "text", "text": current_command}, *normalized_image_blocks]
+                    if normalized_image_blocks
+                    else current_command
+                )
+
                 result = self._run_agent_once(
-                    current_command,
+                    current_user_content,
                     config,
                     attempt_step_callback if step_callback else None,
                 )
@@ -1298,10 +1719,34 @@ def main() -> int:
     parser.add_argument(
         "--llm-base-url",
         default=None,
-        help="Custom base URL for LLM API (required for openai-compatible providers)",
+        help="Custom base URL for LLM API (required for openai-compatible providers, or set LLM_BASE_URL / OPENAI_BASE_URL)",
+    )
+    parser.add_argument(
+        "--llm-max-context-length",
+        type=int,
+        default=None,
+        help="Maximum context length supported by the LLM model (optional)",
+    )
+    parser.add_argument(
+        "--llm-max-output-tokens",
+        type=int,
+        default=None,
+        help="Maximum output tokens for LLM responses (optional)",
+    )
+    parser.add_argument(
+        "--supports-vision",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Override whether the selected LLM model supports image inputs",
     )
     parser.add_argument("--temperature", type=float, default=0.1, help="LLM temperature (0.0-1.0)")
     parser.add_argument("--command", "-c", default=None, help="Single command to execute (non-interactive)")
+    parser.add_argument(
+        "--image",
+        action="append",
+        default=None,
+        help="Optional image file path, URL, or data URI to include with --command (repeatable)",
+    )
     parser.add_argument("--quiet", "-q", action="store_true", help="Reduce verbosity")
     parser.add_argument("--debug", "-d", action="store_true", help="Enable debug output for connection and setup info")
     parser.add_argument(
@@ -1319,6 +1764,10 @@ def main() -> int:
         and args.llm_model is None
     )
 
+    max_context_length = args.llm_max_context_length
+    max_output_tokens = args.llm_max_output_tokens
+    supports_vision = args.supports_vision
+
     if should_prompt:
         config = prompt_user_for_llm_config()
         if config:
@@ -1326,6 +1775,12 @@ def main() -> int:
             llm_model = config.get("llm_model", "llama2")
             llm_base_url = config.get("llm_base_url")
             llm_api_key = config.get("llm_api_key")
+            if max_context_length is None:
+                max_context_length = config.get("max_context_length")
+            if max_output_tokens is None:
+                max_output_tokens = config.get("max_output_tokens")
+            if supports_vision is None:
+                supports_vision = config.get("supports_vision")
         else:
             llm_provider = "ollama"
             llm_model = "llama2"
@@ -1337,8 +1792,11 @@ def main() -> int:
         llm_base_url = args.llm_base_url
         llm_api_key = args.llm_api_key
 
-    if not llm_api_key:
-        llm_api_key = os.getenv("OPENAI_API_KEY") or os.getenv("LLM_API_KEY")
+    if llm_provider != "ollama":
+        if not llm_base_url:
+            llm_base_url = resolve_llm_base_url()
+        if not llm_api_key:
+            llm_api_key = resolve_llm_api_key()
 
     uav_api_key = args.uav_api_key or os.getenv("UAV_API_KEY")
     settings_for_agent = load_llm_settings() or {}
@@ -1364,18 +1822,22 @@ def main() -> int:
             debug=args.debug,
             share_blackboard_by_session=share_blackboard_by_session,
             toolchain_json_recording=toolchain_json_recording,
+            max_context_length=max_context_length,
+            max_output_tokens=max_output_tokens,
+            supports_vision=supports_vision,
         )
     except Exception as e:
         print(f"❌ Failed to create agent: {e}")
         print("\nMake sure:")
         print("  - The required LangChain packages are installed")
         print("  - Ollama is running (if using --llm-provider ollama)")
-        print("  - OPENAI_API_KEY is set (if using --llm-provider openai)")
+        print("  - OPENAI_API_KEY / LLM_API_KEY is set (if using OpenAI or openai-compatible)")
+        print("  - LLM_BASE_URL / OPENAI_BASE_URL or --llm-base-url is set (if using openai-compatible)")
         print("  - UAV API server is accessible")
         return 1
 
     if args.command:
-        result = agent.execute(args.command)
+        result = agent.execute(args.command, images=args.image)
         print(result["output"])
         return 0 if result["success"] else 1
 

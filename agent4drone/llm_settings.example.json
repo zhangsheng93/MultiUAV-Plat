@@ -101,6 +101,27 @@
       "allow_endpoint_edit": true,
       "allow_api_toggle": true,
       "system_prompt": "You are a UAV task planning and action control agent. please answer in English no matter what language I ask."
+    },
+    "Qwen3.8 Flash Next": {
+      "type": "openai-compatible",
+      "base_url": "",
+      "base_url_env": "QWEN_API_BASE_URL",
+      "models_endpoint": "/models",
+      "chat_endpoint": "/chat/completions",
+      "requires_api_key": true,
+      "api_key": "",
+      "api_key_env": "QWEN_API_KEY",
+      "encoding": "utf-8",
+      "default_model": "Qwen3.8-Flash-Next",
+      "default_models": [
+        "Qwen3.8-Flash-Next"
+      ],
+      "max_context_length": 262144,
+      "max_output_tokens": 65536,
+      "supports_vision": true,
+      "allow_endpoint_edit": true,
+      "allow_api_toggle": true,
+      "system_prompt": "You are a UAV task planning and action control agent. please answer in English no matter what language I ask."
     }
   }
 }

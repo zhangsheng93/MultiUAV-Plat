@@ -3,10 +3,16 @@ import os
 import threading
 import time
 import tkinter as tk
-from tkinter import ttk, scrolledtext, messagebox
+from tkinter import ttk, scrolledtext, messagebox, filedialog
 from typing import Any, Dict, List, Optional
 
-from uav_agent import UAVControlAgent, bool_setting, load_llm_settings
+from uav_agent import (
+    UAVControlAgent,
+    bool_setting,
+    int_setting,
+    load_llm_settings,
+    resolve_provider_llm_config,
+)
 from uav_agent import format_token_usage_for_log
 from logging_config import get_logger
 from pathlib import Path
@@ -144,7 +150,26 @@ class UAVAgentGUI:
                 "requires_api_key": True,
                 "api_key": "",
             },
+            "Qwen3.8 Flash Next": {
+                "type": "openai-compatible",
+                "base_url": "",
+                "base_url_env": "QWEN_API_BASE_URL",
+                "models_endpoint": "/models",
+                "chat_endpoint": "/chat/completions",
+                "default_model": "Qwen3.8-Flash-Next",
+                "default_models": [
+                    "Qwen3.8-Flash-Next",
+                ],
+                "max_context_length": 262144,
+                "max_output_tokens": 65536,
+                "supports_vision": True,
+                "requires_api_key": True,
+                "api_key": "",
+                "api_key_env": "QWEN_API_KEY",
+            },
         }
+        self.attached_images: List[str] = []
+        self.attached_images_var = tk.StringVar(value="")
 
         self.agent: Optional[UAVControlAgent] = None
         self.agent_lock = threading.Lock()
@@ -198,6 +223,12 @@ class UAVAgentGUI:
         merged["default_model"] = merged.get("default_model") or ""
         merged["base_url"] = merged.get("base_url") or defaults.get("base_url", "")
         merged["requires_api_key"] = bool(merged.get("requires_api_key", False))
+        if "max_context_length" in merged:
+            merged["max_context_length"] = int_setting(merged.get("max_context_length"))
+        if "max_output_tokens" in merged:
+            merged["max_output_tokens"] = int_setting(merged.get("max_output_tokens"))
+        if "supports_vision" in merged:
+            merged["supports_vision"] = bool_setting(merged.get("supports_vision"), default=False)
         return merged
 
     def load_app_config(self) -> None:
@@ -364,7 +395,9 @@ class UAVAgentGUI:
         self.command_input.bind("<KP_Enter>", self.handle_command_return)
 
         button_bar = ttk.Frame(input_frame)
-        button_bar.grid(row=1, column=0, sticky="e")
+        button_bar.grid(row=1, column=0, sticky="ew")
+        
+        ttk.Label(button_bar, textvariable=self.attached_images_var, foreground="gray").pack(side=tk.LEFT, padx=(2, 6))
         
         self.send_button = ttk.Button(button_bar, text="Send Command", command=self.send_command)
         self.send_button.pack(side=tk.RIGHT, padx=(6, 0))
@@ -378,7 +411,10 @@ class UAVAgentGUI:
         self.voice_btn = ttk.Button(button_bar, text=voice_text, command=self.toggle_voice_input, state=tk.DISABLED)
         self.voice_btn.pack(side=tk.RIGHT, padx=(6, 0))
 
-        ttk.Button(button_bar, text="Clear", command=lambda: self.command_input.delete("1.0", tk.END)).pack(side=tk.RIGHT, padx=(6, 0))
+        self.attach_image_btn = ttk.Button(button_bar, text="🖼️ Image", command=self.attach_images)
+        self.attach_image_btn.pack(side=tk.RIGHT, padx=(6, 0))
+
+        ttk.Button(button_bar, text="Clear", command=self.clear_command_input).pack(side=tk.RIGHT, padx=(6, 0))
 
         
 
@@ -499,6 +535,9 @@ class UAVAgentGUI:
                     debug=debug,
                     share_blackboard_by_session=share_blackboard_by_session,
                     toolchain_json_recording=toolchain_json_recording,
+                    max_context_length=llm_params['max_context_length'],
+                    max_output_tokens=llm_params['max_output_tokens'],
+                    supports_vision=llm_params['supports_vision'],
                 )
             except Exception as exc:
                 if show_warnings:
@@ -513,27 +552,38 @@ class UAVAgentGUI:
 
             self.agent = agent
             model_name = llm_params['llm_model']
+            vision_badge = " (vision enabled)" if agent.supports_vision else ""
             self.root.after(0, lambda: self.set_status("✅ Agent ready."))
-            self.root.after(0, lambda: self.append_chat("System", f"🚀 Agent initialized with model '{model_name or 'default'}'."))
+            self.root.after(
+                0,
+                lambda: self.append_chat(
+                    "System",
+                    f"🚀 Agent initialized with model '{model_name or 'default'}'{vision_badge}.",
+                ),
+            )
             self.root.after(0, lambda: self.refresh_session_summary(silent=True))
 
     def _extract_llm_params(self, config: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         """Extract and validate LLM parameters from provider config."""
-        provider_type = config.get("type", "ollama")
-        base_url = config.get("base_url", "").strip()
-        model = self.model_var.get().strip() or config.get("default_model", "")
-        api_key = str(config.get("api_key", "") or "").strip()
+        resolved = resolve_provider_llm_config(
+            self.provider_var.get(),
+            config,
+            model_override=self.model_var.get().strip(),
+        )
+        llm_provider = resolved["llm_provider"]
+        llm_base_url = resolved["llm_base_url"]
+        api_key = resolved["llm_api_key"] or ""
 
-        # Determine provider type
-        if provider_type == "ollama":
-            llm_provider = "ollama"
-            llm_base_url = None
-        else:
-            if "api.openai.com" in base_url:
-                llm_provider = "openai"
-            else:
-                llm_provider = "openai-compatible"
-            llm_base_url = base_url or None
+        if llm_provider == "openai-compatible" and not llm_base_url:
+            self.root.after(
+                0,
+                lambda: messagebox.showwarning(
+                    "Base URL",
+                    "The selected provider requires an OpenAI-compatible Base URL (configure it or set an environment variable).",
+                ),
+            )
+            self.root.after(0, lambda: self.set_status("🌐 Configure a Base URL to initialize this provider."))
+            return None
 
         # Check API key requirement
         if config.get("requires_api_key") and not api_key:
@@ -546,9 +596,12 @@ class UAVAgentGUI:
 
         return {
             'llm_provider': llm_provider,
-            'llm_model': model,
+            'llm_model': resolved['llm_model'],
             'llm_api_key': api_key or None,
-            'llm_base_url': llm_base_url
+            'llm_base_url': llm_base_url,
+            'max_context_length': resolved['max_context_length'],
+            'max_output_tokens': resolved['max_output_tokens'],
+            'supports_vision': resolved['supports_vision'],
         }
 
     # ------------------------------------------------------------------ #
@@ -602,6 +655,37 @@ class UAVAgentGUI:
         self.send_command()
         return "break"
 
+    def _refresh_attached_images_label(self) -> None:
+        if not self.attached_images:
+            self.attached_images_var.set("")
+        elif len(self.attached_images) == 1:
+            self.attached_images_var.set(f"🖼️ 1 image attached ({os.path.basename(self.attached_images[0])})")
+        else:
+            self.attached_images_var.set(f"🖼️ {len(self.attached_images)} images attached")
+
+    def attach_images(self) -> None:
+        if self.agent and not getattr(self.agent, "supports_vision", False):
+            messagebox.showwarning(
+                "Vision Not Supported",
+                f"Current model '{self.agent.llm_model}' does not have vision enabled.",
+            )
+            return
+        paths = filedialog.askopenfilenames(
+            title="Select Image(s)",
+            filetypes=[
+                ("Image files", "*.png *.jpg *.jpeg *.webp *.gif *.bmp"),
+                ("All files", "*.*"),
+            ],
+        )
+        if paths:
+            self.attached_images.extend(list(paths))
+            self._refresh_attached_images_label()
+
+    def clear_command_input(self) -> None:
+        self.command_input.delete("1.0", tk.END)
+        self.attached_images.clear()
+        self._refresh_attached_images_label()
+
     def send_command(self) -> None:
         command = self.command_input.get("1.0", tk.END).strip()
         if not command:
@@ -610,23 +694,34 @@ class UAVAgentGUI:
             messagebox.showwarning("UAV Agent", "Initialize the agent before sending commands.")
             return
 
-        self.append_chat("You", command)
+        images = list(self.attached_images)
+        if images and not getattr(self.agent, "supports_vision", False):
+            messagebox.showwarning(
+                "Vision Not Supported",
+                f"Current model '{self.agent.llm_model}' does not support image inputs.",
+            )
+            return
+
+        chat_display = command if not images else f"{command} [+{len(images)} image(s)]"
+        self.append_chat("You", chat_display)
         self.command_input.delete("1.0", tk.END)
+        self.attached_images.clear()
+        self._refresh_attached_images_label()
         self.clear_steps()
         self.send_button.configure(state=tk.DISABLED)
         self.set_status("🧠 Executing command...")
 
-        thread = threading.Thread(target=self._execute_command, args=(command,), daemon=True)
+        thread = threading.Thread(target=self._execute_command, args=(command, images), daemon=True)
         thread.start()
 
-    def _execute_command(self, command: str) -> None:
+    def _execute_command(self, command: str, images: Optional[List[str]] = None) -> None:
         """Execute command - delegates to UAVControlAgent.execute() method."""
         with self.agent_lock:
             if not self.agent:
                 self.root.after(0, lambda: self.set_status("ℹ️ Agent not initialized."))
                 return
             try:
-                logger.info("GUI command started command_length=%d", len(command))
+                logger.info("GUI command started command_length=%d image_count=%d", len(command), len(images or []))
                 def on_step_update(steps: List[Any]) -> None:
                     steps_text = self._format_intermediate_steps(steps)
                     self.root.after(0, lambda: self.append_steps(steps_text))
@@ -636,7 +731,10 @@ class UAVAgentGUI:
                         self.root.after(0, lambda: self.set_status("🧠 Executing command..."))
 
                 # Delegate to agent's execute method - it handles all LLM interaction
-                result = self.agent.execute(command, step_callback=on_step_update)
+                if images:
+                    result = self.agent.execute(command, step_callback=on_step_update, images=images)
+                else:
+                    result = self.agent.execute(command, step_callback=on_step_update)
             except Exception as exc:
                 logger.exception("GUI command failed: %s", exc)
                 self.root.after(0, lambda: self.append_chat("System", f"Error executing command: {exc}"))
@@ -782,6 +880,23 @@ class UAVAgentGUI:
         api_entry = ttk.Entry(dialog, textvariable=api_key_var, show="*", width=30)
         api_entry.grid(row=6, column=1, sticky="ew", padx=10, pady=4)
 
+        ttk.Label(dialog, text="Max Context Length:").grid(row=7, column=0, sticky="w", padx=10, pady=4)
+        max_context_var = tk.StringVar(
+            value=str(config.get("max_context_length")) if config.get("max_context_length") else ""
+        )
+        ttk.Entry(dialog, textvariable=max_context_var).grid(row=7, column=1, sticky="ew", padx=10, pady=4)
+
+        ttk.Label(dialog, text="Max Output Tokens:").grid(row=8, column=0, sticky="w", padx=10, pady=4)
+        max_output_var = tk.StringVar(
+            value=str(config.get("max_output_tokens")) if config.get("max_output_tokens") else ""
+        )
+        ttk.Entry(dialog, textvariable=max_output_var).grid(row=8, column=1, sticky="ew", padx=10, pady=4)
+
+        supports_vision_var = tk.BooleanVar(value=bool_setting(config.get("supports_vision"), default=False))
+        ttk.Checkbutton(dialog, text="Supports Vision (Image Input)", variable=supports_vision_var).grid(
+            row=9, column=0, columnspan=2, sticky="w", padx=10, pady=4
+        )
+
         def sync_api_state(*_):
             state = tk.NORMAL if requires_key_var.get() else tk.DISABLED
             api_entry.config(state=state)
@@ -790,17 +905,21 @@ class UAVAgentGUI:
         requires_key_var.trace_add("write", sync_api_state)
 
         button_frame = ttk.Frame(dialog)
-        button_frame.grid(row=7, column=0, columnspan=2, pady=10)
+        button_frame.grid(row=10, column=0, columnspan=2, pady=10)
 
         def save():
-            updated = {
+            updated = dict(config)
+            updated.update({
                 "type": type_var.get(),
                 "base_url": base_var.get().strip(),
                 "default_model": default_model_var.get().strip(),
                 "default_models": [item.strip() for item in defaults_var.get().split(",") if item.strip()],
                 "requires_api_key": requires_key_var.get(),
                 "api_key": api_key_var.get().strip(),
-            }
+                "max_context_length": int_setting(max_context_var.get().strip()),
+                "max_output_tokens": int_setting(max_output_var.get().strip()),
+                "supports_vision": supports_vision_var.get(),
+            })
             self.provider_configs[name] = self.ensure_config_defaults(name, updated)
             if name == self.provider_var.get():
                 self.on_provider_change()

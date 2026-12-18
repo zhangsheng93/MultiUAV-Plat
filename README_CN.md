@@ -144,12 +144,12 @@ npm run dev:demo
 
 ### 4. 运行 Agent4Drone
 
-Agent4Drone 会调用外部 LLM backend，因此启动前需要提供你自己的大模型服务 API key。你可以在本地编辑 `llm_settings.json`，也可以导出 `OPENAI_API_KEY` 或 `LLM_API_KEY` 等环境变量。
+Agent4Drone 会调用外部 LLM backend，因此启动前需要提供你自己的大模型服务地址与 API key。你可以在本地编辑 `llm_settings.json`（已被 `.gitignore` 忽略），也可以导出 `OPENAI_API_KEY` / `LLM_API_KEY` 与 `LLM_BASE_URL` / `OPENAI_BASE_URL` 等环境变量（使用 `Qwen3.8 Flash Next` 预设时也可导出 `QWEN_API_BASE_URL` / `QWEN_API_KEY`）。
 
 ```bash
 cd agent4drone
 cp llm_settings.example.json llm_settings.json
-# 在 llm_settings.json 中填入自己的 LLM API key，或导出 OPENAI_API_KEY / LLM_API_KEY。
+# 在 llm_settings.json 中填入自己的 LLM 服务地址和 API key，或导出对应环境变量。
 ```
 
 Agent4Drone 支持两种运行模式：

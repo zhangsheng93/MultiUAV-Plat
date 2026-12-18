@@ -144,12 +144,12 @@ npm run dev:demo
 
 ### 4. Run Agent4Drone
 
-Agent4Drone calls an external LLM backend, so you need to provide your own model-provider API key before starting it. You can either edit `llm_settings.json` locally or export an environment variable such as `OPENAI_API_KEY` or `LLM_API_KEY`.
+Agent4Drone calls an external LLM backend, so you need to provide your own model-provider endpoint and API key before starting it. You can either edit `llm_settings.json` locally (git-ignored) or export environment variables such as `OPENAI_API_KEY` / `LLM_API_KEY` and `LLM_BASE_URL` / `OPENAI_BASE_URL` (or `QWEN_API_BASE_URL` / `QWEN_API_KEY` for the `Qwen3.8 Flash Next` preset).
 
 ```bash
 cd agent4drone
 cp llm_settings.example.json llm_settings.json
-# Add your own LLM API key in llm_settings.json, or export OPENAI_API_KEY / LLM_API_KEY.
+# Add your own LLM base URL / API key in llm_settings.json, or export env vars.
 ```
 
 Agent4Drone can be used in two modes:

@@ -1,2 +1,5 @@
 .DS_Store
 *.pyc
+agent4drone/llm_settings.json
+agent4drone/logs/
+agent4drone/.env

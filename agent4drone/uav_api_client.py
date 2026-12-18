@@ -2,6 +2,7 @@
 UAV API Client
 Wrapper for the UAV Control System API to simplify drone operations
 """
+import base64
 import json
 import requests
 from datetime import datetime
@@ -365,6 +366,85 @@ class UAVAPIClient:
     def get_task_progress(self, session_id: str = 'current') -> Dict[str, Any]:
         """Get mission task completion progress"""
         return self._request('GET', f'/sessions/{session_id}/task-progress')
+
+    def get_current_session_screenshot(
+        self,
+        *,
+        image_format: str = "png",
+        width: int = 1024,
+        height: int = 768,
+        show_status: bool = False,
+        show_label: bool = True,
+    ) -> bytes:
+        """Fetch a rendered binary screenshot of the current active session."""
+        fmt = image_format.lower()
+        if fmt not in {"png", "jpg", "jpeg"}:
+            raise ValueError("image_format must be 'png', 'jpg', or 'jpeg'")
+        endpoint = "/sessions/current/screenshot"
+        url = f"{self.base_url}{endpoint}"
+        params = {
+            "format": fmt,
+            "width": width,
+            "height": height,
+            "show_status": str(bool(show_status)).lower(),
+            "show_label": str(bool(show_label)).lower(),
+        }
+        headers = dict(self.headers)
+        logger.info(
+            "MultiUAV-Plat request method=GET endpoint=%s params=%s json=null data=null",
+            endpoint,
+            _format_log_value(params),
+        )
+        api_call_record = self._start_api_call_record("GET", endpoint, {"params": params})
+        try:
+            response = requests.request("GET", url, headers=headers, params=params)
+            response.raise_for_status()
+            content = response.content
+            content_type = response.headers.get("content-type", f"image/{'jpeg' if fmt in {'jpg', 'jpeg'} else fmt}")
+            self._finish_api_call_record(
+                api_call_record,
+                success=True,
+                status_code=response.status_code,
+                response={"content_type": content_type, "bytes": len(content)},
+            )
+            return content
+        except requests.exceptions.HTTPError as e:
+            status_code = e.response.status_code if e.response is not None else None
+            error_message = f"API request failed: {e}"
+            self._finish_api_call_record(
+                api_call_record,
+                success=False,
+                status_code=status_code,
+                response=_response_json_safe(e.response) if e.response is not None else None,
+                error=error_message,
+            )
+            raise Exception(error_message)
+        except requests.exceptions.RequestException as e:
+            error_message = f"API request failed: {e}"
+            self._finish_api_call_record(api_call_record, success=False, error=error_message)
+            raise Exception(error_message)
+
+    def get_current_session_screenshot_data_url(
+        self,
+        *,
+        image_format: str = "png",
+        width: int = 1024,
+        height: int = 768,
+        show_status: bool = False,
+        show_label: bool = True,
+    ) -> str:
+        """Fetch the current session screenshot encoded as an OpenAI-compatible data URI."""
+        fmt = image_format.lower()
+        img_bytes = self.get_current_session_screenshot(
+            image_format=fmt,
+            width=width,
+            height=height,
+            show_status=show_status,
+            show_label=show_label,
+        )
+        mime_type = "image/jpeg" if fmt in {"jpg", "jpeg"} else "image/png"
+        encoded = base64.b64encode(img_bytes).decode("ascii")
+        return f"data:{mime_type};base64,{encoded}"
 
     # Environment Operations
     def get_weather(self) -> Dict[str, Any]:
